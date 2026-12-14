@@ -18,7 +18,7 @@ make tenant NS=analytics TEAM=analytics-team
 
 Shared pipeline infrastructure is cheaper to operate than per-tenant deployments. But sharing creates risk — a bug in one team's pipeline can corrupt another team's data, a noisy query can starve a neighbour's writes, and a single Grafana dashboard shows everyone's metrics mixed together.
 
-isolane solves this with structural isolation. The separation is enforced at the database role level, the Redis consumer group level, and the Prometheus label level — not by application logic. Even if there's a bug in the application, the database will reject any cross-tenant query.
+isolane aims at structural isolation: separation enforced by the data stores rather than by application code. **v1 does not fully achieve this yet.** What is enforced today is schema-level access for the tenant roles (`{ns}_role` cannot read another tenant's schemas). Row-level security covers only the platform metadata tables. The pipeline workers, dbt and the provisioner connect as a database superuser, so they are not constrained by it. See [Known limitations](#known-limitations) and the reproducible experiments in [`experiments/isolation-lab`](experiments/isolation-lab).
 
 ---
 
@@ -50,9 +50,9 @@ dbt run --target {namespace}   Transform staging → active
 
 | Layer | Mechanism |
 |---|---|
-| Postgres | Row-level security + scoped roles (`{ns}_role`) |
-| Redis | Separate streams (`{ns}.work-queue`) and consumer groups |
-| RocksDB | Column families (`ns_{namespace}`) |
+| Postgres | Scoped roles and schemas (`{ns}_role`, enforced); row-level security on metadata tables only |
+| Redis | Separate streams (`{ns}.work-queue`) and consumer groups (naming and routing, not access control) |
+| RocksDB | Column families (`ns_{namespace}`), a logical namespace rather than access control |
 | Prometheus | `tenant=` label injected at scrape time (`honor_labels: false`) |
 | Grafana | Separate org per namespace |
 | dbt | `--target {namespace}` scopes all writes to `{ns}_active` |
@@ -392,6 +392,19 @@ isolane v1 is designed for single-region deployment on Docker Compose or a singl
 3. **TLS** — put a reverse proxy (nginx, Caddy) in front of the API and Grafana
 4. **Alertmanager receivers** — configure Slack/PagerDuty webhooks in `monitoring/alertmanager/alertmanager.yml`
 5. **Backup** — snapshot the Postgres volume and Redis RDB file
+
+## Known limitations
+
+Verified by experiment against commit `dffd5ad` (see `experiments/isolation-lab`). Tracked for v1.1.
+
+- **Superuser data path.** dbt, the engine and the provisioner connect as superuser `mtpif`, which bypasses RLS and every grant.
+- **Shared default password.** All `{ns}_role` roles are created with the same `TENANT_ROLE_PASSWORD`.
+- **API tenant scoping.** `set_tenant_context` is chosen by the caller, so a query that can inject SQL can switch tenant; tenant isolation in the API also relies on `WHERE tenant_id = $1`.
+- **No RLS on tenant data tables.** RLS covers `users`, `pipelines`, `pipeline_runs` and `refresh_tokens` only, without `FORCE`.
+- **Redis.** No ACL users, so any client can read any stream. With `maxmemory-policy allkeys-lru` one tenant's volume can evict another tenant's whole stream and consumer group (5 of 5 trials when idle; 3 of 5 even when the stream was being read).
+- **Metrics.** The worker does not label metrics by tenant, so the per-tenant scrape jobs each report the same totals. The Grafana datasource `tenant=` parameter does not filter Prometheus results.
+- **Kafka and RocksDB.** Kafka runs PLAINTEXT without an authorizer in Compose; the RocksDB package is not installed by default and the client falls back to an in-memory dictionary.
+- **Tests.** The isolation suite passes when RLS policies are weakened or when extra grants are given on staging or quarantine schemas.
 
 ---
 
